@@ -500,6 +500,15 @@ class TestSignalPhoneRedaction:
         # See skill: xdist-cross-test-pollution Pattern 5.
         monkeypatch.delenv("HERMES_REDACT_SECRETS", raising=False)
         monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
+        # Phone masking is opt-in (HERMES_REDACT_PHONES); these tests cover
+        # it switched on.
+        monkeypatch.setattr("agent.redact._REDACT_PHONES", True)
+
+    def test_phones_kept_when_phone_masking_off(self, monkeypatch):
+        from agent.redact import redact_sensitive_text
+        monkeypatch.setattr("agent.redact._REDACT_PHONES", False)
+        text = "WA: *+6281918999460* and +15551234567"
+        assert redact_sensitive_text(text) == text
 
     def test_us_number(self):
         from agent.redact import redact_sensitive_text
