@@ -19,7 +19,7 @@
  *   node bridge.js --port 3000 --session ~/.hermes/whatsapp/session
  */
 
-import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage, getAggregateVotesInPollMessage, decryptPollVote, getKeyAuthor, jidNormalizedUser } from '@whiskeysockets/baileys';
+import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion, downloadMediaMessage, getAggregateVotesInPollMessage, decryptPollVote, getKeyAuthor, jidNormalizedUser } from '@whiskeysockets/baileys';
 import express from 'express';
 import { Boom } from '@hapi/boom';
 import pino from 'pino';
@@ -38,6 +38,7 @@ import {
   buildLocationPayload,
   buildTextSendPayload,
   createBoundedMessageStore,
+  createWaVersionResolver,
   extractBridgeEvent,
   inboundReadReceiptKeys,
   inferMediaType,
@@ -431,12 +432,25 @@ function emitPairEvent(event) {
   } catch {}
 }
 
+// WhatsApp closes the connection with 405 when the announced WhatsApp Web
+// version is too old, so ask web.whatsapp.com for the current one first.
+const waVersion = createWaVersionResolver({
+  fetchLive: fetchLatestWaWebVersion,
+  fetchPublished: fetchLatestBaileysVersion,
+});
+let announcedVersion = null;
+let consecutiveVersionRejections = 0;
+
 async function startSocket() {
   const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
-  const { version } = await fetchLatestBaileysVersion();
+  const { version, source } = await waVersion.resolve();
+  announcedVersion = version ? version.join('.') : 'Baileys built-in default';
+  if (!PAIR_JSON) {
+    console.log(`🔢 Using WhatsApp Web version ${announcedVersion} (from ${source})`);
+  }
 
   sock = makeWASocket({
-    version,
+    ...(version ? { version } : {}),
     auth: state,
     logger,
     printQRInTerminal: false,
@@ -479,10 +493,29 @@ async function startSocket() {
         process.exit(1);
       } else {
         // 515 = restart requested (common after pairing). Always reconnect.
+        // 405 = WhatsApp rejected the announced version. Drop it so the next
+        // attempt looks the version up again instead of resending it.
         emitPairEvent({ event: 'disconnected', reason });
+        if (reason === 405) {
+          waVersion.invalidate();
+          consecutiveVersionRejections += 1;
+        } else {
+          consecutiveVersionRejections = 0;
+        }
         if (!PAIR_JSON) {
           if (reason === 515) {
             console.log('↻ WhatsApp requested restart (code 515). Reconnecting...');
+          } else if (reason === 405) {
+            console.log(
+              `⚠️  WhatsApp rejected the connection (reason: 405). WhatsApp Web version ${announcedVersion} is probably out of date. ` +
+              'Looking up the current version and reconnecting in 3s...',
+            );
+            if (consecutiveVersionRejections >= 3) {
+              console.log(
+                '   Still rejected after 3 tries. Check that this machine can reach https://web.whatsapp.com/sw.js, ' +
+                'which is where the current version is read from.',
+              );
+            }
           } else {
             console.log(`⚠️  Connection closed (reason: ${reason}). Reconnecting in 3s...`);
           }
@@ -491,6 +524,7 @@ async function startSocket() {
       }
     } else if (connection === 'open') {
       connectionState = 'connected';
+      consecutiveVersionRejections = 0;
       const connectedUser = sock?.user
         ? {
             id: sock.user.id || null,

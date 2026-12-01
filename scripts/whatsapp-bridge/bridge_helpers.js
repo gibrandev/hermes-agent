@@ -573,3 +573,71 @@ export function pollCreationMessageFromPayload(payload) {
   };
   return message;
 }
+
+/** True for a WhatsApp Web version triple such as [2, 3000, 1056653580]. */
+export function isWaVersion(value) {
+  return Array.isArray(value)
+    && value.length === 3
+    && value.every(part => Number.isInteger(part) && part >= 0);
+}
+
+async function lookupWaVersion(fetchVersion, timeoutMs) {
+  if (typeof fetchVersion !== 'function') return null;
+  let timer;
+  const timeout = new Promise(resolve => {
+    timer = setTimeout(() => resolve(null), timeoutMs);
+  });
+  try {
+    const lookup = Promise.resolve()
+      .then(() => fetchVersion({ signal: AbortSignal.timeout(timeoutMs) }))
+      .catch(() => null);
+    const result = await Promise.race([lookup, timeout]);
+    // Both Baileys lookups swallow their own errors and return the version
+    // built into the library with isLatest: false. That built-in version is
+    // the one WhatsApp rejects, so only an explicit isLatest answer counts.
+    if (result?.isLatest === true && isWaVersion(result.version)) {
+      return [...result.version];
+    }
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Pick the WhatsApp Web version the bridge announces when it connects.
+ *
+ * WhatsApp closes the connection with 405 when the announced version is too
+ * old. The list Baileys publishes on GitHub (fetchLatestBaileysVersion) can lag
+ * WhatsApp by months while still claiming isLatest: true, so the version
+ * WhatsApp Web itself serves (fetchLatestWaWebVersion) is asked first.
+ *
+ * Order: live WhatsApp Web version, then the last live version this process
+ * saw, then the Baileys list, then null (let Baileys use its built-in one).
+ * Call invalidate() after a 405 so the rejected version is not reused.
+ */
+export function createWaVersionResolver({ fetchLive, fetchPublished, timeoutMs = 5000 } = {}) {
+  let lastLive = null;
+
+  async function resolve() {
+    const live = await lookupWaVersion(fetchLive, timeoutMs);
+    if (live) {
+      lastLive = live;
+      return { version: [...live], source: 'web.whatsapp.com' };
+    }
+    if (lastLive) {
+      return { version: [...lastLive], source: 'last web.whatsapp.com lookup' };
+    }
+    const published = await lookupWaVersion(fetchPublished, timeoutMs);
+    if (published) {
+      return { version: published, source: 'Baileys version list' };
+    }
+    return { version: null, source: 'Baileys built-in default' };
+  }
+
+  function invalidate() {
+    lastLive = null;
+  }
+
+  return { resolve, invalidate };
+}
